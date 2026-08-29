@@ -19,7 +19,7 @@ const RADIUS = 18;
 const THICKNESS = 0.26;
 /** Soft sprites strung along the band to give it a glow rather than grain. */
 const GLOW_COUNT = 34;
-const STAR_SIZE_RATIO = 0.02;
+const STAR_SIZE_RATIO = 0.03;
 
 /** Tilt of the galactic plane, so the band cuts the view at an angle. */
 const TILT = new THREE.Euler(0.42, 0.9, 0.28);
@@ -60,7 +60,7 @@ export function createMilkyWay(): MilkyWay {
     const core = 0.55 + 0.45 * Math.max(0, toCore);
     // Dust lanes: narrow bands of near-nothing rather than an even wash.
     const lane = 1 - 0.75 * Math.exp(-((lat / (THICKNESS * 0.22)) ** 2));
-    const light = 0.16 + 0.5 * Math.random() ** 2 * core * lane;
+    const light = 0.3 + 0.7 * Math.random() ** 2 * core * lane;
     const warm = Math.random() < 0.12;
     c.setHSL(warm ? 0.09 : 0.58 + Math.random() * 0.08, warm ? 0.45 : 0.3, light);
     c.toArray(colors, i * 3);
@@ -104,7 +104,7 @@ export function createMilkyWay(): MilkyWay {
     ],
     256,
   );
-  const glow: BillboardLayer = makeBillboardLayer(glowTexture, GLOW_COUNT, 0.5);
+  const glow: BillboardLayer = makeBillboardLayer(glowTexture, GLOW_COUNT, 0.85);
   glow.mesh.renderOrder = -3;
   group.add(glow.mesh);
 

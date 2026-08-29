@@ -15,13 +15,13 @@ import { makeRadialTexture } from "./textures";
 const ORBIT = 1.85;
 const SPEED = 0.075;
 /** Hull length, in graph radii. */
-const SIZE = 0.11;
+const SIZE = 0.05;
 /** Exhaust trail samples. */
 const TRAIL = 42;
 /** Seconds between trail samples. */
 const TRAIL_STEP = 0.045;
 /** Trail point size, in graph radii. */
-const TRAIL_SIZE = 0.055;
+const TRAIL_SIZE = 0.03;
 
 export interface Spaceship {
   objects: THREE.Object3D[];
