@@ -1,0 +1,462 @@
+"use client";
+
+import { useEffect, useRef } from "react";
+import * as THREE from "three";
+import type { Simulation3D } from "d3-force-3d";
+import {
+  ALPHA_TARGET,
+  createGraphData,
+  createSimulation,
+  DRAG_ALPHA,
+  palette,
+  type GraphLink,
+  type GraphNode,
+} from "@/lib/graph";
+import { createCameraRig } from "@/lib/scene/camera-rig";
+import { createLinkLayer } from "@/lib/scene/links";
+import { createNebula } from "@/lib/scene/nebula";
+import { createWind } from "@/lib/scene/wind";
+import { createMilkyWay } from "@/lib/scene/milkyway";
+import { createMeteors } from "@/lib/scene/meteors";
+import { createComet } from "@/lib/scene/comet";
+import { createSpaceship } from "@/lib/scene/spaceship";
+import { createNodeLayer } from "@/lib/scene/nodes";
+import { pickAt } from "@/lib/scene/picking";
+
+const NODE_TARGET = 2400;
+const FOV = 55;
+/** Fog density is derived from the graph radius, so the look is scale-free. */
+const FOG_K = 1.7;
+/**
+ * The sky is drawn well outside the graph, so the far plane follows the
+ * layout too. Precision is set by the near plane, not this, so the extra
+ * range is effectively free.
+ */
+const FAR_RADII = 18;
+/** Ticks run before the first frame so the camera opens on a formed graph. */
+const PRESETTLE_TICKS = 90;
+/** Ticks run up front when motion is reduced, so the graph arrives laid out. */
+const SETTLE_TICKS = 400;
+
+export interface GraphViewProps {
+  className?: string;
+  /**
+   * Streams faint streaks through the volume, so the graph reads as sitting in
+   * a moving medium. Off by default: it is one more draw call and a thousand
+   * more moving things, and it is a taste call rather than a default.
+   */
+  wind?: boolean;
+  /** A dense belt of stars around one great circle, with a diffuse glow. */
+  milkyWay?: boolean;
+  /** Occasional shooting stars that flare and fade. */
+  meteors?: boolean;
+  /** One comet on a slow pass, with separate ion and dust tails. */
+  comet?: boolean;
+  /** A small craft making slow passes, with an exhaust trail. */
+  spaceship?: boolean;
+}
+
+export default function GraphView({
+  className,
+  wind = false,
+  milkyWay = false,
+  meteors = false,
+  comet = false,
+  spaceship = false,
+}: GraphViewProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const reduceQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const reduceMotion = reduceQuery.matches;
+
+    // three creates its own canvas, so every mount gets a fresh one. A canvas
+    // keeps its WebGL context for life, so reusing one across StrictMode's
+    // double mount would hand the second renderer a context the first tore down.
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        powerPreference: "high-performance",
+      });
+    } catch {
+      // No WebGL: leave the dark ground in place rather than throwing.
+      return;
+    }
+
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setClearColor(palette.void, 1);
+    // Without this the hub cores clip to flat white and lose their hue at the
+    // exact point they are meant to read as the brightest thing on screen.
+    // The glows, stars and nebula opt out via toneMapped: false.
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.25;
+    const el = renderer.domElement;
+    el.style.display = "block";
+    el.style.width = "100%";
+    el.style.height = "100%";
+    el.style.touchAction = "none";
+    container.appendChild(el);
+
+    const scene = new THREE.Scene();
+    const fog = new THREE.FogExp2(palette.void, 0.0042);
+    scene.fog = fog;
+
+    const camera = new THREE.PerspectiveCamera(FOV, 1, 0.5, 6000);
+    camera.position.set(0, 0, 420);
+
+    scene.add(new THREE.AmbientLight(0x5878c8, 1.15));
+    const key = new THREE.DirectionalLight(0xdce8ff, 1.5);
+    key.position.set(1, 1.4, 1);
+    scene.add(key);
+    const rim = new THREE.DirectionalLight(0x3f6bd8, 0.9);
+    rim.position.set(-1, -0.6, -0.8);
+    scene.add(rim);
+
+    // ---- scene layers ----------------------------------------------------
+
+    const data = createGraphData(NODE_TARGET);
+    const nodes = data.nodes;
+    const sim: Simulation3D<GraphNode, GraphLink> = createSimulation(data);
+    // Ticks are driven from the render loop, so d3's own timer must not run.
+    sim.stop();
+
+    const nodeLayer = createNodeLayer(data);
+    const linkLayer = createLinkLayer(data, nodeLayer.baseColors);
+    const nebula = createNebula();
+    const windLayer = wind ? createWind() : null;
+    const milkyWayLayer = milkyWay ? createMilkyWay() : null;
+    const meteorLayer = meteors ? createMeteors() : null;
+    const cometLayer = comet ? createComet() : null;
+    const shipLayer = spaceship ? createSpaceship() : null;
+
+    for (const o of [
+      ...(milkyWayLayer?.objects ?? []),
+      ...nebula.objects,
+      ...(windLayer?.objects ?? []),
+      ...(cometLayer?.objects ?? []),
+      ...(meteorLayer?.objects ?? []),
+      ...(shipLayer?.objects ?? []),
+      ...linkLayer.objects,
+      ...nodeLayer.objects,
+    ]) {
+      scene.add(o);
+    }
+
+    const rig = createCameraRig(camera, el, reduceMotion);
+
+    // ---- frame state -----------------------------------------------------
+
+    let viewW = 1;
+    let viewH = 1;
+    let hovered = -1;
+    let dragging = -1;
+    /** Nodes the viewer has taken out of the layout and placed by hand. */
+    const pinned = new Set<number>();
+    let pointerInside = false;
+    let pickPending = false;
+    let raf = 0;
+    let running = false;
+    // THREE.Clock is deprecated in r185, so the frame delta is tracked directly.
+    let lastFrame = performance.now();
+
+    const pointerPx = new THREE.Vector2();
+    const ndc = new THREE.Vector2();
+    const raycaster = new THREE.Raycaster();
+    const dragPlane = new THREE.Plane();
+    const dragPoint = new THREE.Vector3();
+    const planeNormal = new THREE.Vector3();
+
+    const setHovered = (next: number) => {
+      if (next === hovered) return;
+      hovered = next;
+      el.style.cursor = next >= 0 ? "grab" : "";
+      nodeLayer.setHovered(next);
+    };
+
+    const syncScene = (dt: number) => {
+      nodeLayer.sync(hovered, camera);
+      linkLayer.sync(hovered, dt);
+      nebula.sync(camera, rig.graphRadius);
+      windLayer?.sync(dt, rig.graphRadius);
+      milkyWayLayer?.sync(camera, rig.graphRadius);
+      meteorLayer?.sync(dt, rig.graphRadius);
+      cometLayer?.sync(dt, rig.graphRadius);
+      shipLayer?.sync(dt, rig.graphRadius);
+      // Scale fog to the graph so depth reads the same at any layout size.
+      fog.density = FOG_K / Math.max(rig.graphRadius, 1);
+
+      // Chased rather than set outright: the radius moves every frame and
+      // rebuilding the projection matrix for a sub-percent change is waste.
+      const far = Math.max(rig.graphRadius, 1) * FAR_RADII;
+      if (Math.abs(far - camera.far) > camera.far * 0.02) {
+        camera.far = far;
+        camera.updateProjectionMatrix();
+      }
+    };
+
+    const renderFrame = (dt: number) => {
+      if (pickPending) {
+        if (pointerInside && dragging < 0) {
+          setHovered(pickAt(nodes, camera, pointerPx.x, pointerPx.y, viewW, viewH));
+        }
+        pickPending = false;
+      }
+      rig.update(nodes, dt);
+      renderer.render(scene, camera);
+    };
+
+    const loop = () => {
+      const now = performance.now();
+      const dt = Math.min((now - lastFrame) / 1000, 0.1);
+      lastFrame = now;
+
+      sim.tick();
+      syncScene(dt);
+      renderFrame(dt);
+      raf = requestAnimationFrame(loop);
+    };
+
+    const start = () => {
+      if (running || reduceMotion) return;
+      running = true;
+      lastFrame = performance.now();
+      raf = requestAnimationFrame(loop);
+    };
+
+    const stop = () => {
+      if (!running) return;
+      running = false;
+      cancelAnimationFrame(raf);
+    };
+
+    /**
+     * Pause whenever the page is not being looked at. Deliberately keyed off
+     * document.hidden alone: an IntersectionObserver reports a full-viewport
+     * canvas as not intersecting while the tab is backgrounded and does not
+     * reliably fire again on the way back, which leaves the graph frozen until
+     * the viewer clicks it.
+     */
+    const sync = () => {
+      if (!document.hidden && !reduceMotion) start();
+      else stop();
+    };
+
+    /** Redraw once while paused, e.g. on hover or drag under reduced motion. */
+    const redrawIdle = () => {
+      if (running) return;
+      syncScene(0);
+      renderFrame(0);
+    };
+
+    // ---- sizing ----------------------------------------------------------
+
+    const resize = () => {
+      const rect = container.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return;
+      viewW = rect.width;
+      viewH = rect.height;
+      renderer.setSize(rect.width, rect.height, false);
+      camera.aspect = rect.width / rect.height;
+      camera.updateProjectionMatrix();
+      redrawIdle();
+    };
+
+    // ---- interaction -----------------------------------------------------
+
+    const setPointer = (e: PointerEvent) => {
+      const rect = el.getBoundingClientRect();
+      pointerPx.x = e.clientX - rect.left;
+      pointerPx.y = e.clientY - rect.top;
+      ndc.x = (pointerPx.x / rect.width) * 2 - 1;
+      ndc.y = -(pointerPx.y / rect.height) * 2 + 1;
+      pointerInside = true;
+    };
+
+    /**
+     * Capture phase, so this decides before OrbitControls' own bubble-phase
+     * listener: with controls.enabled already false, it bails out early and
+     * never half-starts a camera orbit under the drag.
+     */
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      setPointer(e);
+      const hit = pickAt(nodes, camera, pointerPx.x, pointerPx.y, viewW, viewH);
+      if (hit < 0) return; // not on a node: let OrbitControls orbit
+
+      setHovered(hit);
+      dragging = hit;
+
+      const n = nodes[dragging];
+      // Drag across the plane that faces the camera through the grabbed node.
+      dragPoint.set(n.x ?? 0, n.y ?? 0, n.z ?? 0);
+      camera.getWorldDirection(planeNormal);
+      dragPlane.setFromNormalAndCoplanarPoint(planeNormal, dragPoint);
+
+      n.fx = n.x;
+      n.fy = n.y;
+      n.fz = n.z;
+
+      rig.controls.enabled = false;
+      // OrbitControls fires no start/end events while disabled, so the orbit
+      // has to be suspended and resumed by hand around a node drag.
+      rig.suspendOrbit();
+      el.style.cursor = "grabbing";
+      el.setPointerCapture(e.pointerId);
+      if (!reduceMotion) sim.alphaTarget(DRAG_ALPHA);
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      setPointer(e);
+
+      if (dragging >= 0) {
+        raycaster.setFromCamera(ndc, camera);
+        if (raycaster.ray.intersectPlane(dragPlane, dragPoint)) {
+          const n = nodes[dragging];
+          n.fx = dragPoint.x;
+          n.fy = dragPoint.y;
+          n.fz = dragPoint.z;
+          if (reduceMotion) {
+            sim.tick();
+            redrawIdle();
+          }
+        }
+        return;
+      }
+
+      // Picking is deferred to at most once per frame rather than per event.
+      pickPending = true;
+      redrawIdle();
+    };
+
+    const endPointer = (e: PointerEvent) => {
+      if (dragging >= 0) {
+        // Dropped nodes stay put. Releasing them back into the simulation undid
+        // the reshape the instant the pointer came up, which made the graph
+        // impossible to arrange on purpose; fx/fy/fz stay set until the viewer
+        // double-clicks the node to hand it back.
+        pinned.add(dragging);
+        nodeLayer.setPinned(pinned);
+        sim.alphaTarget(ALPHA_TARGET);
+        dragging = -1;
+        rig.controls.enabled = true;
+        rig.resumeOrbitSoon();
+        el.style.cursor = hovered >= 0 ? "grab" : "";
+      }
+      if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    };
+
+    /**
+     * On a node: hand it back to the layout, or lift it out where it stands.
+     * On empty space: give the camera back to the rig, which re-frames.
+     */
+    const onDoubleClick = (e: MouseEvent) => {
+      const rect = el.getBoundingClientRect();
+      const hit = pickAt(
+        nodes,
+        camera,
+        e.clientX - rect.left,
+        e.clientY - rect.top,
+        viewW,
+        viewH,
+      );
+
+      if (hit < 0) {
+        rig.reframe();
+        redrawIdle();
+        return;
+      }
+
+      const n = nodes[hit];
+      if (pinned.has(hit)) {
+        pinned.delete(hit);
+        n.fx = null;
+        n.fy = null;
+        n.fz = null;
+      } else {
+        pinned.add(hit);
+        n.fx = n.x;
+        n.fy = n.y;
+        n.fz = n.z;
+      }
+      nodeLayer.setPinned(pinned);
+      // A one-shot kick rather than a raised target: alpha decays back on its
+      // own, so a released node is reabsorbed without leaving the graph hot.
+      if (!reduceMotion) sim.alpha(0.3);
+      redrawIdle();
+    };
+
+    const onPointerLeave = () => {
+      if (dragging >= 0) return;
+      pointerInside = false;
+      setHovered(-1);
+      redrawIdle();
+    };
+
+    // ---- wiring ----------------------------------------------------------
+
+    const ro = new ResizeObserver(resize);
+    ro.observe(container);
+    resize();
+
+    if (reduceMotion) {
+      // Arrive already laid out and framed, then never animate.
+      sim.tick(SETTLE_TICKS);
+      for (let i = 0; i < 240; i++) rig.update(nodes, 0);
+      rig.controls.addEventListener("change", redrawIdle);
+    } else {
+      // Open on a formed graph rather than mid-expansion, so the camera is
+      // never sitting inside the cloud on the first frames.
+      sim.tick(PRESETTLE_TICKS);
+      for (let i = 0; i < 200; i++) rig.update(nodes, 0);
+    }
+    syncScene(0);
+    renderFrame(0);
+    sync();
+
+    el.addEventListener("pointerdown", onPointerDown, true);
+    el.addEventListener("pointermove", onPointerMove);
+    el.addEventListener("pointerup", endPointer);
+    el.addEventListener("pointercancel", endPointer);
+    el.addEventListener("pointerleave", onPointerLeave);
+    el.addEventListener("dblclick", onDoubleClick);
+    document.addEventListener("visibilitychange", sync);
+
+    return () => {
+      stop();
+      ro.disconnect();
+      el.removeEventListener("pointerdown", onPointerDown, true);
+      el.removeEventListener("pointermove", onPointerMove);
+      el.removeEventListener("pointerup", endPointer);
+      el.removeEventListener("pointercancel", endPointer);
+      el.removeEventListener("pointerleave", onPointerLeave);
+      el.removeEventListener("dblclick", onDoubleClick);
+      document.removeEventListener("visibilitychange", sync);
+      rig.controls.removeEventListener("change", redrawIdle);
+      rig.dispose();
+      sim.stop();
+
+      // A leaked renderer burns a WebGL context and browsers cap those at
+      // roughly 16, so every mount has to give its context back.
+      scene.clear();
+      nodeLayer.dispose();
+      linkLayer.dispose();
+      nebula.dispose();
+      windLayer?.dispose();
+      milkyWayLayer?.dispose();
+      meteorLayer?.dispose();
+      cometLayer?.dispose();
+      shipLayer?.dispose();
+      renderer.dispose();
+      renderer.forceContextLoss();
+      el.remove();
+    };
+    // `wind` changes what is in the scene, so flipping it rebuilds. The teardown
+    // above is symmetric, so that is safe — just not something to do per frame.
+  }, [wind, milkyWay, meteors, comet, spaceship]);
+
+  return <div ref={containerRef} aria-hidden="true" className={className} />;
+}
