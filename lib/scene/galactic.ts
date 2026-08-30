@@ -67,6 +67,65 @@ export function createGalacticFrame(): GalacticFrame {
   };
 }
 
+const skyCam = new THREE.Vector3();
+
+/**
+ * Ceiling on how far the near sky will chase the camera, in graph radii.
+ *
+ * Uncapped it would swallow the deep field: the belt sits at 18 spreads, so a
+ * spread that kept growing would push it straight out through the clusters.
+ * Capped, the near sky tops out with its belt at 54 radii and the web beyond
+ * starts at 80, leaving a clean gap between the two.
+ *
+ * Past the cap the viewer does leave the near sky behind — which is the point.
+ * It dissolves on the way out rather than hanging there as a ball of sprites;
+ * see nearSkyFade.
+ */
+const SKY_MAX_GROWTH = 3;
+
+/** Camera distance from the origin, in graph radii. */
+export function viewRadii(camera: THREE.Camera, graphRadius: number): number {
+  camera.getWorldPosition(skyCam);
+  return skyCam.length() / Math.max(graphRadius, 1);
+}
+
+export function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/** Near sky fades out as the viewer leaves it, so its outer edge is never seen
+ *  as an edge. Floored rather than taken to zero: the galaxy you came from
+ *  should still be back there, just faint. */
+const NEAR_FADE = [14, 45] as const;
+const NEAR_FADE_FLOOR = 0.12;
+
+export function nearSkyFade(camera: THREE.Camera, graphRadius: number): number {
+  const t = smoothstep(NEAR_FADE[0], NEAR_FADE[1], viewRadii(camera, graphRadius));
+  return 1 - (1 - NEAR_FADE_FLOOR) * t;
+}
+
+/**
+ * How far out to place the sky, in world units. Every shell is quoted as a
+ * multiple of this — the innermost stars at 8, the Milky Way belt at 18.
+ *
+ * Feeding it the graph radius alone was right while the dolly was clamped
+ * inside 7 radii. The camera is unbounded now, so pulling back far enough put
+ * the viewer outside their own sky, looking at it as a finite ball of sprites
+ * with a hard circular edge. Growing the spread with the camera's own distance
+ * pushes the shells out ahead of it, so the inside is the only place there is.
+ *
+ * The divisor leaves the innermost shell comfortably beyond the camera: at 8
+ * spreads it sits at 1.33x the viewer's distance from the origin. Below that
+ * crossover — which covers all normal viewing, the rig framing the graph from
+ * about 2.55 radii — the graph radius still wins and nothing moves.
+ */
+export function skySpread(camera: THREE.Camera, graphRadius: number): number {
+  camera.getWorldPosition(skyCam);
+  const radius = Math.max(graphRadius, 1);
+  return Math.min(Math.max(radius, skyCam.length() / 6), radius * SKY_MAX_GROWTH);
+}
+
 /** Combined transmission through every lane at a given latitude, 0..1. */
 export function laneTransmission(lanes: DustLane[], lat: number): number {
   let t = 1;

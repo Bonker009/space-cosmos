@@ -16,6 +16,7 @@ import { createCameraRig } from "@/lib/scene/camera-rig";
 import { createLinkLayer } from "@/lib/scene/links";
 import { createGalacticFrame } from "@/lib/scene/galactic";
 import { createNebula } from "@/lib/scene/nebula";
+import { createDeepField } from "@/lib/scene/deepfield";
 import { createWind } from "@/lib/scene/wind";
 import { createMilkyWay } from "@/lib/scene/milkyway";
 import { createMeteors } from "@/lib/scene/meteors";
@@ -25,6 +26,10 @@ import { createEyes } from "@/lib/scene/eyes";
 import { createNodeLayer } from "@/lib/scene/nodes";
 import { pickAt } from "@/lib/scene/picking";
 import { NO_FOCUS, type Focus } from "@/lib/scene/focus";
+import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
+import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 
 const NODE_TARGET = 2400;
 const FOV = 55;
@@ -33,6 +38,17 @@ const FOG_K = 1.7;
 // The frustum belongs to the camera rig, which is the only thing that knows how
 // far the viewer has dollied out. It used to be set here too, at 18 radii
 // against the rig's 32, so the two overwrote each other every single frame.
+/**
+ * Bloom. Only genuinely bright things should bleed, so the threshold sits well
+ * above the sky: the node cores run an emissive intensity of 2.2 and the
+ * meteors, pulses and eyes are additive, so they clear it while the nebula and
+ * the starfield do not. Strength is low because almost everything out here is
+ * already additive and stacking a glow on a glow washes the middle out.
+ */
+const BLOOM_STRENGTH = 0.65;
+const BLOOM_RADIUS = 0.55;
+const BLOOM_THRESHOLD = 0.6;
+
 /** Ticks run before the first frame so the camera opens on a formed graph. */
 const PRESETTLE_TICKS = 90;
 /** Ticks run up front when motion is reduced, so the graph arrives laid out. */
@@ -59,6 +75,19 @@ export interface GraphViewProps {
    * blink, and fade back out.
    */
   eyes?: boolean;
+  /**
+   * Bleed the bright things into their surroundings.
+   *
+   * This moves tone mapping, so it is not a purely additive switch. three drops
+   * every material to NoToneMapping while it is rendering into a render target,
+   * which is what a composer renders into -- so the eleven layers that opt out
+   * with `toneMapped: false` cannot opt out of anything here, and the ACES
+   * curve that keeps the hub cores from clipping has to be applied once at the
+   * end of the chain instead. That is the right order anyway: bloom wants
+   * linear light, and a curve applied before it would flatten the very
+   * highlights it exists to find.
+   */
+  bloom?: boolean;
 }
 
 export default function GraphView({
@@ -69,6 +98,7 @@ export default function GraphView({
   comet = false,
   spaceship = false,
   eyes = false,
+  bloom = false,
 }: GraphViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -97,7 +127,10 @@ export default function GraphView({
     renderer.setClearColor(palette.void, 1);
     // Without this the hub cores clip to flat white and lose their hue at the
     // exact point they are meant to read as the brightest thing on screen.
-    // The glows, stars and nebula opt out via toneMapped: false.
+    // The glows, stars and nebula opt out via toneMapped: false -- except under
+    // bloom, where the composer renders to a target, three forces every
+    // material to NoToneMapping there, and OutputPass applies this curve to the
+    // whole frame at the end instead. Both paths read this setting.
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.25;
     const el = renderer.domElement;
@@ -153,6 +186,9 @@ export default function GraphView({
     // describe a single galaxy rather than two crossing each other.
     const galactic = createGalacticFrame();
     const nebula = createNebula(galactic);
+    // The cosmic web, well outside the near sky. Draws nothing until the
+    // viewer has pulled back far enough for it to mean anything.
+    const deepField = createDeepField();
     const windLayer = wind ? createWind() : null;
     const milkyWayLayer = milkyWay ? createMilkyWay(galactic) : null;
     const meteorLayer = meteors ? createMeteors() : null;
@@ -162,6 +198,7 @@ export default function GraphView({
 
     for (const o of [
       ...(milkyWayLayer?.objects ?? []),
+      ...deepField.objects,
       ...nebula.objects,
       ...(windLayer?.objects ?? []),
       ...(cometLayer?.objects ?? []),
@@ -175,6 +212,35 @@ export default function GraphView({
     }
 
     const rig = createCameraRig(camera, el, reduceMotion);
+
+    // ---- post ------------------------------------------------------------
+
+    /**
+     * Render chain when bloom is on: the scene into a half-float target so
+     * highlights survive above 1, the bloom off that, then one pass at the end
+     * for the tone curve and the colour space. Null when bloom is off, and the
+     * renderer draws straight to the canvas as before.
+     *
+     * The first lever if this turns out to be heavy is composer.setPixelRatio:
+     * the bloom mips are already half-res, but the base render is not, and on a
+     * retina display this is drawing the whole scene at twice the linear size.
+     */
+    let composer: EffectComposer | null = null;
+    let bloomPass: UnrealBloomPass | null = null;
+    if (bloom) {
+      composer = new EffectComposer(renderer);
+      composer.addPass(new RenderPass(scene, camera));
+      bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(1, 1),
+        BLOOM_STRENGTH,
+        BLOOM_RADIUS,
+        BLOOM_THRESHOLD,
+      );
+      composer.addPass(bloomPass);
+      // Reads renderer.toneMapping and renderer.toneMappingExposure, which are
+      // set above, so the two render paths agree on the curve.
+      composer.addPass(new OutputPass());
+    }
 
     // ---- frame state -----------------------------------------------------
 
@@ -223,10 +289,14 @@ export default function GraphView({
       nodeLayer.sync(camera, dt);
       linkLayer.sync(focus, dt);
       nebula.sync(camera, rig.graphRadius);
-      windLayer?.sync(dt, rig.graphRadius);
+      deepField.sync(camera, rig.graphRadius, dt);
+      windLayer?.sync(dt, camera, rig.graphRadius);
       milkyWayLayer?.sync(camera, rig.graphRadius);
-      meteorLayer?.sync(dt, rig.graphRadius);
-      cometLayer?.sync(dt, rig.graphRadius);
+      meteorLayer?.sync(dt, camera, rig.graphRadius);
+      cometLayer?.sync(dt, camera, rig.graphRadius);
+      // The ship is the one moving thing still quoted against the layout alone,
+      // and deliberately: it is a craft flying around this graph, not sky, so
+      // it should recede with the graph as the viewer pulls away from both.
       shipLayer?.sync(dt, rig.graphRadius);
       eyeLayer?.sync(dt, camera, rig.graphRadius);
       // Scale fog to the graph so depth reads the same at any layout size.
@@ -241,7 +311,8 @@ export default function GraphView({
         pickPending = false;
       }
       rig.update(nodes, dt);
-      renderer.render(scene, camera);
+      if (composer) composer.render(dt);
+      else renderer.render(scene, camera);
     };
 
     const loop = () => {
@@ -295,6 +366,9 @@ export default function GraphView({
       viewW = rect.width;
       viewH = rect.height;
       renderer.setSize(rect.width, rect.height, false);
+      // The composer keeps its own render targets, so it has to be told too or
+      // the scene is drawn at the old size and stretched across the new canvas.
+      composer?.setSize(rect.width, rect.height);
       camera.aspect = rect.width / rect.height;
       camera.updateProjectionMatrix();
       redrawIdle();
@@ -431,6 +505,61 @@ export default function GraphView({
       redrawIdle();
     };
 
+    // ---- environment -----------------------------------------------------
+
+    /**
+     * The hull is metalness 0.7 and the wings 0.6, and a metallic surface has
+     * almost no diffuse term — most of what it should show is a reflection of
+     * whatever is around it. With scene.environment unset that reflection is
+     * black, which is why the wings read as the darkest part of the craft:
+     * they are the one metallic thing here with no emissive to fall back on.
+     *
+     * Generated from the scene rather than loaded, so the craft reflects this
+     * sky rather than a stock one, and the project goes on shipping no assets,
+     * no loader and no licence to track — the same reasoning spaceship.ts gives
+     * for building the hull out of primitives.
+     *
+     * Run once. The result is a heavily blurred irradiance map, so it stays
+     * convincing as the layout breathes and the sky drifts; regenerating it per
+     * frame would mean six extra scene renders plus a convolution, for a
+     * difference nothing on screen could resolve.
+     */
+    const buildEnvironment = () => {
+      const pmrem = new THREE.PMREMGenerator(renderer);
+
+      // Fog is exponential and scaled to the graph, so at sky distances it
+      // resolves to flat void — capture it and the reflection carries none of
+      // the colour it exists to pick up.
+      const fogWas = scene.fog;
+      scene.fog = null;
+
+      // A craft should not light itself. Its additive exhaust would burn a
+      // hotspot into its own reflection, and it is the only object here close
+      // enough to the sample point to do that.
+      const shipVisible = shipLayer?.objects.map((o) => o.visible);
+      shipLayer?.objects.forEach((o) => (o.visible = false));
+
+      // fromScene samples from the origin, which is where the graph is centred.
+      // Its far plane defaults to 100 and the sky sits thousands of units out,
+      // so leaving that alone would capture the graph and nothing behind it.
+      const target = pmrem.fromScene(scene, 0, 1, camera.far);
+      scene.environment = target.texture;
+      // Assigning the environment is not enough on its own: fromScene renders
+      // the scene to fill the cube, which compiles every standard material
+      // against an environment of null, and they go on using that program.
+      // Found the hard way -- without this the reflection is simply absent,
+      // with no error and no warning.
+      scene.traverse((o) => {
+        const m = (o as Partial<THREE.Mesh>).material;
+        if (m && !Array.isArray(m) && m.isMaterial) m.needsUpdate = true;
+      });
+
+      shipLayer?.objects.forEach((o, i) => (o.visible = shipVisible![i]));
+      scene.fog = fogWas;
+      pmrem.dispose();
+      return target;
+    };
+
     // ---- wiring ----------------------------------------------------------
 
     const ro = new ResizeObserver(resize);
@@ -448,7 +577,11 @@ export default function GraphView({
       sim.tick(PRESETTLE_TICKS);
       for (let i = 0; i < 200; i++) rig.update(nodes, 0);
     }
+    // After the settle, so the cube sees a formed graph, and after syncScene,
+    // which is what puts the far plane on the sky rather than on the opening
+    // guess of 6000.
     syncScene(0);
+    const environment = buildEnvironment();
     renderFrame(0);
     sync();
 
@@ -477,6 +610,9 @@ export default function GraphView({
       // A leaked renderer burns a WebGL context and browsers cap those at
       // roughly 16, so every mount has to give its context back.
       scene.clear();
+      scene.environment = null;
+      environment.dispose();
+      deepField.dispose();
       nodeLayer.dispose();
       linkLayer.dispose();
       nebula.dispose();
@@ -486,13 +622,17 @@ export default function GraphView({
       cometLayer?.dispose();
       shipLayer?.dispose();
       eyeLayer?.dispose();
+      // The composer owns two full-size half-float targets and the bloom pass
+      // owns a mip chain of five more, none of which the renderer knows about.
+      bloomPass?.dispose();
+      composer?.dispose();
       renderer.dispose();
       renderer.forceContextLoss();
       el.remove();
     };
     // `wind` changes what is in the scene, so flipping it rebuilds. The teardown
     // above is symmetric, so that is safe — just not something to do per frame.
-  }, [wind, milkyWay, meteors, comet, spaceship, eyes]);
+  }, [wind, milkyWay, meteors, comet, spaceship, eyes, bloom]);
 
   return <div ref={containerRef} aria-hidden="true" className={className} />;
 }

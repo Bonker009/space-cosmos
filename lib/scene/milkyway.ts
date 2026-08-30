@@ -13,7 +13,7 @@
  */
 
 import * as THREE from "three";
-import { laneTransmission, type GalacticFrame } from "./galactic";
+import { laneTransmission, nearSkyFade, skySpread, type GalacticFrame } from "./galactic";
 import { makeBillboardLayer, makeRadialTexture, type BillboardLayer } from "./textures";
 
 /** Stars in the belt. They are individually dim; the density is the effect. */
@@ -27,8 +27,16 @@ const STAR_COUNT = [4600, 6400] as const;
 const BRIGHT_COUNT = [180, 320] as const;
 /** Shell the band sits on, in graph radii. Outside every other sky layer. */
 const RADIUS = 18;
-/** Soft sprites strung along the band to give it a glow rather than grain. */
-const GLOW_COUNT = [26, 46] as const;
+/**
+ * Soft sprites strung along the band to give it a glow rather than grain.
+ * They have to overlap to read as one band: the sprite's alpha peaks at 0.22
+ * and is gone by its own edge, so its visible core is well under half the quad.
+ * At the old count and scale the visible cores did not touch, and the belt read
+ * as a necklace of evenly spaced beads rather than as a galaxy.
+ */
+const GLOW_COUNT = [34, 56] as const;
+/** Quad size, in the group's local units against a belt radius of 18. */
+const GLOW_SCALE = [12, 30] as const;
 const STAR_SIZE_RATIO = 0.03;
 const BRIGHT_SIZE_RATIO = 0.085;
 
@@ -133,12 +141,19 @@ export function createMilkyWay(frame: GalacticFrame): MilkyWay {
     ],
     256,
   );
-  const glow: BillboardLayer = makeBillboardLayer(glowTexture, glowCount, 0.85);
+  // Lowered with the size and count above: these overlap heavily now, and
+  // additive blending turns overlap straight into brightness.
+  const GLOW_OPACITY = 0.5;
+  const glow: BillboardLayer = makeBillboardLayer(glowTexture, glowCount, GLOW_OPACITY);
   glow.mesh.renderOrder = -3;
   group.add(glow.mesh);
 
   const glowSeeds = Array.from({ length: glowCount }, (_, i) => {
-    const lon = (i / glowCount) * Math.PI * 2 + Math.random() * 0.2;
+    // Stratified, but jittered across the whole of its own sector rather than
+    // by a token 0.2 radians. Even spacing is what made them read as beads;
+    // fully random longitudes would clump and leave gaps instead, so each
+    // sprite gets one sector and lands anywhere in it.
+    const lon = ((i + Math.random()) / glowCount) * Math.PI * 2;
     const lat = gaussian() * frame.thickness * 0.5;
     const cosLat = Math.cos(lat);
     return {
@@ -148,7 +163,7 @@ export function createMilkyWay(frame: GalacticFrame): MilkyWay {
       // Bigger and brighter toward the core end of the belt, and thinned where
       // a lane crosses so the glow does not fill in the gaps the stars leave.
       scale:
-        (5 + Math.random() * 7) *
+        lerp(GLOW_SCALE[0], GLOW_SCALE[1], Math.random()) *
         (0.6 + 0.6 * Math.max(0, Math.cos(lon - frame.coreLon))) *
         lerp(0.45, 1, laneTransmission(frame.lanes, lat)),
       spin: Math.random() * Math.PI * 2,
@@ -160,11 +175,20 @@ export function createMilkyWay(frame: GalacticFrame): MilkyWay {
   const groupQuat = new THREE.Quaternion();
 
   const sync = (camera: THREE.Camera, graphRadius: number) => {
-    const spread = Math.max(graphRadius, 1);
+    // Tracks the camera as well as the layout, so the belt stays outside the
+    // viewer however far back the dolly goes.
+    const spread = skySpread(camera, graphRadius);
     group.scale.setScalar(spread);
     // PointsMaterial.size is in world units and ignores object scale, so it has
     // to be scaled by hand or the belt is sub-pixel and simply never appears.
-    for (const tier of tiers) tier.material.size = tier.sizeRatio * spread;
+    // Dissolves as the viewer leaves it, so the belt is never seen from outside
+    // as a hard-edged hoop of sprites.
+    const fade = nearSkyFade(camera, graphRadius);
+    for (const tier of tiers) {
+      tier.material.size = tier.sizeRatio * spread;
+      tier.material.opacity = fade;
+    }
+    glow.material.opacity = GLOW_OPACITY * fade;
 
     // The glow quads live inside a rotated group, so the camera's orientation
     // has to be brought into that local space or they billboard sideways.

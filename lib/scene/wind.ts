@@ -11,6 +11,7 @@
  */
 
 import * as THREE from "three";
+import { nearSkyFade } from "./galactic";
 
 /** Streaks in flight. One LineSegments draw call regardless. */
 const COUNT = 550;
@@ -28,7 +29,7 @@ const TURN = 0.045;
 export interface Wind {
   objects: THREE.Object3D[];
   /** Advance the field. `dt` is in seconds. */
-  sync(dt: number, graphRadius: number): void;
+  sync(dt: number, camera: THREE.Camera, graphRadius: number): void;
   dispose(): void;
 }
 
@@ -107,14 +108,20 @@ export function createWind(): Wind {
     pos[i * 3 + 2] = flow.z * back + perpA.z * a + perpB.z * b;
   };
 
-  const sync = (dt: number, graphRadius: number) => {
+  const sync = (dt: number, camera: THREE.Camera, graphRadius: number) => {
     elapsed += dt;
 
     // Swing the flow direction slowly around a fixed axis.
     const angle = TURN * elapsed;
     flow.set(1, 0.12, 0.35).normalize().applyAxisAngle(swing, angle);
 
+    // The wind belongs to the graph rather than to the sky -- it is the medium
+    // this cluster sits in, so it stays the size of the cluster instead of
+    // chasing the camera the way the nebula and the belt do. What it must not
+    // do is hang there as a bright knot around the origin once the viewer has
+    // left, so it dissolves on the way out on the same curve the near sky uses.
     mesh.scale.setScalar(Math.max(graphRadius, 1));
+    material.opacity = nearSkyFade(camera, graphRadius);
 
     for (let i = 0; i < COUNT; i++) {
       const step = SPEED * speed[i] * dt;

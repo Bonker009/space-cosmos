@@ -11,15 +11,20 @@
  */
 
 import * as THREE from "three";
+import { skySpread } from "./galactic";
 import { makeRadialTexture } from "./textures";
 
 /** Particles per tail. */
 const ION_COUNT = 220;
 const DUST_COUNT = 260;
-/** Orbit radius and speed, in graph radii and radians per second. */
+/**
+ * Orbit radius and speed, in sky spreads and radians per second. Spreads
+ * because the dolly is unbounded and a pass quoted against the layout alone
+ * shrinks to a point at the origin the moment the viewer pulls back.
+ */
 const ORBIT = 3.2;
 const ORBIT_SPEED = 0.045;
-/** Tail lengths, in graph radii. */
+/** Tail lengths, in sky spreads, like the orbit they hang off. */
 const ION_LENGTH = 3.2;
 const DUST_LENGTH = 2.1;
 /** How far the dust tail bends off the anti-sun line, in radians. */
@@ -31,7 +36,7 @@ const SUN = new THREE.Vector3(-0.55, 0.7, -0.45).normalize();
 
 export interface Comet {
   objects: THREE.Object3D[];
-  sync(dt: number, graphRadius: number): void;
+  sync(dt: number, camera: THREE.Camera, graphRadius: number): void;
   dispose(): void;
 }
 
@@ -98,9 +103,9 @@ export function createComet(): Comet {
 
   let elapsed = Math.random() * 100;
 
-  const sync = (dt: number, graphRadius: number) => {
+  const sync = (dt: number, camera: THREE.Camera, graphRadius: number) => {
     elapsed += dt;
-    const scale = Math.max(graphRadius, 1);
+    const scale = skySpread(camera, graphRadius);
     // Point size is in world units and ignores object scale — set it directly.
     for (const t of [ion, dust, head]) t.material.size = t.sizeRatio * scale;
     const a = elapsed * ORBIT_SPEED;

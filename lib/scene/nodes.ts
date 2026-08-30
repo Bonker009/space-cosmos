@@ -53,6 +53,10 @@ function makeNodeMaterial(flatShading: boolean) {
     color: 0xffffff,
     roughness: 0.42,
     metalness: 0.05,
+    // The bodies opt out of the scene environment. They are barely metallic
+    // and already carry an emissive ramp doing the work, and letting the
+    // captured sky add irradiance on top washed all 2400 of them out to white.
+    envMapIntensity: 0,
     emissive: new THREE.Color(0xffffff),
     // Carries the whole leaf-to-hub ramp, so it has to be well above 1: the
     // body sits in front of its own glow billboard and would read as a dark

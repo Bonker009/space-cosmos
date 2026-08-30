@@ -21,6 +21,8 @@ export function makeRadialTexture(stops: [number, string][], size = 128): THREE.
 
 export interface BillboardLayer {
   mesh: THREE.InstancedMesh;
+  /** Exposed so callers can fade a whole layer with viewing distance. */
+  material: THREE.MeshBasicMaterial;
   dispose(): void;
 }
 
@@ -51,6 +53,7 @@ export function makeBillboardLayer(
 
   return {
     mesh,
+    material,
     dispose() {
       geometry.dispose();
       material.dispose();

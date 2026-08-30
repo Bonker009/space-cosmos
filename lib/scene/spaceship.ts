@@ -20,6 +20,13 @@ const SIZE = 0.05;
 const TRAIL = 42;
 /** Seconds between trail samples. */
 const TRAIL_STEP = 0.045;
+/**
+ * How strongly the hull reads the scene environment. Well under 1 because the
+ * captured sky is genuinely HDR — it takes in the additive, deliberately
+ * un-tonemapped glow layers — so a straight 1 blows the craft to white.
+ */
+const ENV_REFLECT = 0.7;
+
 /** Trail point size, in graph radii. */
 const TRAIL_SIZE = 0.03;
 /** Reach of the engine light, in hull lengths. */
@@ -49,6 +56,9 @@ export function createSpaceship(): Spaceship {
     metalness: 0.7,
     emissive: new THREE.Color(0x1b2b55),
     emissiveIntensity: 0.6,
+    // The craft is the only thing here meant to reflect its surroundings, so
+    // it is the only thing that opts in. See buildEnvironment in graph-view.
+    envMapIntensity: ENV_REFLECT,
   });
   const body = new THREE.Mesh(bodyGeometry, bodyMaterial);
   hull.add(body);
@@ -58,6 +68,10 @@ export function createSpaceship(): Spaceship {
     color: 0x6b779c,
     roughness: 0.5,
     metalness: 0.6,
+    // The wings are the reason this exists: metallic, and the one part of the
+    // craft with no emissive to fall back on, so with nothing to reflect they
+    // were a flat black bar.
+    envMapIntensity: ENV_REFLECT,
   });
   const wing = new THREE.Mesh(wingGeometry, wingMaterial);
   wing.position.z = 0.12;

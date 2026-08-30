@@ -16,9 +16,15 @@ const FIT_MARGIN = 1.18;
 const FIT_EASE = 0.05;
 /** Idle delay before the camera picks the auto-orbit back up. */
 const ORBIT_RESUME_MS = 2600;
-/** Far plane headroom past the camera, in graph radii. Must clear the
- *  outermost sky shell, which is the Milky Way belt at 18 radii. */
-const FAR_RADII = 32;
+/**
+ * Far plane headroom past the camera, in graph radii. Must clear the outermost
+ * thing in the scene, which is no longer the near sky: the deep field's cosmic
+ * web runs out to 600 radii from the origin, and unlike the near sky it does
+ * not chase the camera, so at any dolly distance it can be that much further
+ * away again. At 32 — enough for the Milky Way belt alone — the entire web sat
+ * behind the far plane and never drew.
+ */
+const FAR_RADII = 700;
 
 export interface CameraRig {
   controls: OrbitControls;

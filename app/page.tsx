@@ -11,6 +11,7 @@ export default function Home() {
         comet
         spaceship
         eyes
+        bloom
         className="absolute inset-0 h-full w-full"
       />
     </main>

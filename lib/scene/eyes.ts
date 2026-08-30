@@ -24,6 +24,7 @@
 
 import * as THREE from "three";
 import { bakeEyeSprite, bakePupilSprite, EYE_SPECS, pupilPlacement } from "./eye-texture";
+import { skySpread } from "./galactic";
 import { makeBillboardLayer, type BillboardLayer } from "./textures";
 
 /** Eyes in the near swarm. A crowd is the point, so this is deliberately high. */
@@ -48,19 +49,18 @@ const TOTAL = NEAR_COUNT + WATCHERS * 2;
  */
 const TEX = 384;
 
-/** Near shell, in graph radii -- outside the graph, inside the stars. */
+/** Near shell, in sky spreads -- outside the graph, inside the stars. */
 const DIST_MIN = 2.1;
 const DIST_MAX = 6.6;
 /**
- * Far shell. Past the camera's furthest zoom-out, which camera-rig caps at 7
- * radii, and out among the star shells that begin at 8.
+ * Far shell, in sky spreads, out among the star shells that begin at 8.
  *
- * The ceiling is not an aesthetic choice. camera-rig and graph-view each set
- * camera.far from the graph radius and disagree -- 32 radii against 18 -- so
- * both run every frame and the survivor depends on call order. Anything past
- * about 10 radii here is inside the generous frustum and clipped by the tight
- * one, which would pop watchers in and out as the two fight. Staying under it
- * is correct either way. Raising this means settling that first.
+ * The old ceiling here was a workaround rather than a choice: camera-rig and
+ * graph-view each set camera.far and disagreed, so anything past about ten
+ * popped in and out as the two fought. graph-view no longer touches the
+ * frustum and the rig tracks it against the dolly, so this is a taste call
+ * again -- the watchers sit just inside the innermost stars, which is where
+ * they read as being among them rather than in front of them.
  */
 const FAR_DIST_MIN = 8.5;
 const FAR_DIST_MAX = 10.5;
@@ -386,7 +386,10 @@ export function createEyes(): Eyes {
   const sync = (dt: number, camera: THREE.Camera, graphRadius: number) => {
     camera.getWorldQuaternion(facing);
     camera.getWorldPosition(camPos);
-    const radius = Math.max(graphRadius, 1);
+    // Both shells are quoted in spreads, so the swarm keeps crowding the volume
+    // the camera flies through however far out the viewer dollies. Distance and
+    // sprite size share the scale, so apparent size does not change with it.
+    const radius = skySpread(camera, graphRadius);
 
     // Every slot is cleared first and only the live ones written back. An eye
     // changes variant when it respawns, which moves it between layers, so a slot

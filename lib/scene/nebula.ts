@@ -14,7 +14,7 @@
  */
 
 import * as THREE from "three";
-import type { GalacticFrame } from "./galactic";
+import { nearSkyFade, skySpread, type GalacticFrame } from "./galactic";
 import { makeBillboardLayer, makeRadialTexture, type BillboardLayer } from "./textures";
 import { bakeGalaxyTexture, bakeNebulaTexture, NEBULA_SPECS } from "./nebula-texture";
 
@@ -42,6 +42,7 @@ const GALAXY_COUNT = [11, 18] as const;
  * way the nebula clouds are dealt across their specs.
  */
 const GALAXY_VARIANTS = 4;
+const GALAXY_OPACITY = 0.9;
 
 interface GalaxySeed {
   x: number;
@@ -238,7 +239,7 @@ export function createNebula(frame: GalacticFrame): Nebula {
 
   const galaxies = galaxyBuckets.map((bucket) => {
     const texture = bakeGalaxyTexture(Math.floor(Math.random() * 0x7fffffff));
-    const layer: BillboardLayer = makeBillboardLayer(texture, bucket.length, 0.9);
+    const layer: BillboardLayer = makeBillboardLayer(texture, bucket.length, GALAXY_OPACITY);
     layer.mesh.renderOrder = -3;
     layer.mesh.instanceColor = new THREE.InstancedBufferAttribute(
       new Float32Array(bucket.length * 3),
@@ -258,8 +259,17 @@ export function createNebula(frame: GalacticFrame): Nebula {
   const dummy = new THREE.Object3D();
 
   const sync = (camera: THREE.Camera, graphRadius: number) => {
+    // The clouds are mid-ground: they belong to the graph and keep its scale,
+    // so their relationship to it does not shift as the viewer dollies.
     const spread = Math.max(graphRadius, 1);
+    // The shells and the galaxies are sky, and grow ahead of the camera so it
+    // can never end up outside them looking at a finite ball of sprites.
+    const sky = skySpread(camera, graphRadius);
+    // Everything out here dissolves as the viewer pulls away from it, so the
+    // shells are never seen from outside as a finite ball with a hard edge.
+    const fade = nearSkyFade(camera, graphRadius);
     for (const c of clouds) {
+      c.layer.material.opacity = CLOUD_OPACITY * fade;
       for (let i = 0; i < c.seeds.length; i++) {
         const seed = c.seeds[i];
         seed.spin += seed.spinRate;
@@ -276,16 +286,18 @@ export function createNebula(frame: GalacticFrame): Nebula {
     // Shell and point size grow together, so the sky looks identical at any
     // node count while the camera stays well inside it.
     for (const s of stars) {
-      s.points.scale.setScalar(spread);
-      s.material.size = s.spec.sizeRatio * spread;
+      s.points.scale.setScalar(sky);
+      s.material.size = s.spec.sizeRatio * sky;
+      s.material.opacity = fade;
     }
 
     for (const g of galaxies) {
+      g.layer.material.opacity = GALAXY_OPACITY * fade;
       for (let i = 0; i < g.seeds.length; i++) {
         const seed = g.seeds[i];
-        dummy.position.set(seed.x * spread, seed.y * spread, seed.z * spread);
+        dummy.position.set(seed.x * sky, seed.y * sky, seed.z * sky);
         dummy.quaternion.copy(seed.quaternion);
-        dummy.scale.set(seed.sx * spread, seed.sy * spread, 1);
+        dummy.scale.set(seed.sx * sky, seed.sy * sky, 1);
         dummy.updateMatrix();
         g.layer.mesh.setMatrixAt(i, dummy.matrix);
       }
