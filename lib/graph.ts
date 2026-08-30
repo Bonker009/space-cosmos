@@ -22,6 +22,7 @@ import {
   type SimulationNodeDatum3D,
 } from "d3-force-3d";
 import type { SimulationLinkDatum } from "d3-force";
+import { titleVault } from "./titles";
 
 /** Deep space. Mirrored by the ground colour in app/globals.css. */
 export const palette = {
@@ -47,6 +48,8 @@ export const CLUSTER_HUES = [0.48, 0.645, 0.565, 0.735, 0.525, 0.69, 0.6] as con
 
 export interface GraphNode extends SimulationNodeDatum3D {
   id: number;
+  /** Note name. The only human-readable thing about a node, so search reads it. */
+  title: string;
   degree: number;
   r: number;
   /** 0..1 by degree; drives colour, emissive strength and halo size */
@@ -124,6 +127,9 @@ export function createGraphData(nodeTarget = 700): GraphData {
     const id = nodes.length;
     nodes.push({
       id,
+      // Filled once the whole vault exists: a title depends on whether the node
+      // turned out to be a hub, and degree is not known until every link is in.
+      title: "",
       degree: 0,
       r: 0,
       weight: 0,
@@ -221,6 +227,10 @@ export function createGraphData(nodeTarget = 700): GraphData {
     n.weight = Math.min(Math.sqrt(degree[i] / Math.max(maxDegree, 1)), 1);
     n.hub = degree[i] >= 5;
   });
+
+  // Last, because a hub is named for its subject and a leaf is named after it.
+  const titles = titleVault(nodes);
+  nodes.forEach((n, i) => (n.title = titles[i]));
 
   return { nodes, links, neighbours };
 }

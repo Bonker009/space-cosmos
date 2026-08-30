@@ -14,10 +14,13 @@
  */
 
 import * as THREE from "three";
+import type { GalacticFrame } from "./galactic";
 import { makeBillboardLayer, makeRadialTexture, type BillboardLayer } from "./textures";
 import { bakeGalaxyTexture, bakeNebulaTexture, NEBULA_SPECS } from "./nebula-texture";
 
-const CLOUD_COUNT = 64;
+/** Drawn per scene, like everything else out here, so the sky is never twice
+ *  the same. Baking is the cost that scales with it, and it is paid once. */
+const CLOUD_COUNT = [56, 84] as const;
 /** Low, because the sprites are additive and routinely overlap each other — and
  *  lowered again with the count, or the extra layers just wash the middle out. */
 const CLOUD_OPACITY = 0.17;
@@ -32,7 +35,22 @@ interface CloudSeed {
 }
 
 /** Distant galaxies, scattered out past the star shells. */
-const GALAXY_COUNT = 7;
+const GALAXY_COUNT = [11, 18] as const;
+/**
+ * Distinct spirals baked for them. A material carries one map, so each variant
+ * costs a draw call — the galaxies are dealt round-robin across these the same
+ * way the nebula clouds are dealt across their specs.
+ */
+const GALAXY_VARIANTS = 4;
+
+interface GalaxySeed {
+  x: number;
+  y: number;
+  z: number;
+  sx: number;
+  sy: number;
+  quaternion: THREE.Quaternion;
+}
 
 interface StarSpec {
   n: number;
@@ -47,11 +65,11 @@ interface StarSpec {
   light: [number, number];
   /**
    * Squashes the layer toward a plane, giving a Milky Way band. 0 is an even
-   * shell. The tilt keeps the band off the horizontal, where it would read as
-   * a rendering seam rather than as a galaxy seen edge-on.
+   * shell. A banded layer is rotated onto the shared galactic plane rather than
+   * carrying a tilt of its own, so it lines up with the bright belt in
+   * milkyway.ts instead of crossing it.
    */
   band?: number;
-  tilt?: [number, number, number];
 }
 
 const STAR_LAYERS: StarSpec[] = [
@@ -70,7 +88,6 @@ const STAR_LAYERS: StarSpec[] = [
     warmShare: 0.2,
     light: [0.25, 0.7],
     band: 0.34,
-    tilt: [0.42, 0, 0.75],
   },
 ];
 
@@ -94,10 +111,12 @@ function scatter(out: Float32Array, i: number, radius: number, band = 0) {
 }
 
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+const randIn = ([lo, hi]: readonly [number, number]) =>
+  Math.round(lerp(lo, hi, Math.random()));
 
-export function createNebula(): Nebula {
+export function createNebula(frame: GalacticFrame): Nebula {
   // Unit-sphere placements; the layer is scaled to the graph each frame.
-  const seeds = Array.from({ length: CLOUD_COUNT }, (): CloudSeed => {
+  const seeds = Array.from({ length: randIn(CLOUD_COUNT) }, (): CloudSeed => {
     const u = Math.random() * 2 - 1;
     const th = Math.random() * Math.PI * 2;
     const rr = Math.sqrt(Math.max(0, 1 - u * u));
@@ -185,32 +204,24 @@ export function createNebula(): Nebula {
     });
     const points = new THREE.Points(geometry, material);
     points.frustumCulled = false;
-    if (spec.tilt) points.rotation.fromArray(spec.tilt);
+    if (spec.band) points.setRotationFromEuler(frame.tilt);
     return { geometry, material, points, spec };
   });
 
   // Galaxies keep a fixed orientation instead of facing the camera: a disc
   // that swung to follow the viewer would read as a sticker, where a fixed
   // inclination reads as something genuinely far away.
-  const galaxyTexture = bakeGalaxyTexture(5);
-  const galaxies = makeBillboardLayer(galaxyTexture, GALAXY_COUNT, 0.9);
-  galaxies.mesh.renderOrder = -3;
-  galaxies.mesh.instanceColor = new THREE.InstancedBufferAttribute(
-    new Float32Array(GALAXY_COUNT * 3),
-    3,
-  );
-
-  const galaxySeeds = Array.from({ length: GALAXY_COUNT }, (_, i) => {
+  const galaxySeeds = Array.from({ length: randIn(GALAXY_COUNT) }, (): GalaxySeed => {
     const u = Math.random() * 2 - 1;
     const th = Math.random() * Math.PI * 2;
     const rr = Math.sqrt(Math.max(0, 1 - u * u));
-    const dist = lerp(9, 13, Math.random());
+    const dist = lerp(9, 13.5, Math.random());
     // Squashing one axis is the inclination: near 1 is face-on, near 0 edge-on.
     // Floored well above zero: a disc taken to near edge-on collapses into a
     // bright hairline that reads as a rendering artefact, not as a galaxy.
     const incline = lerp(0.3, 1, Math.random() ** 1.4);
-    const size = lerp(0.3, 0.85, Math.random() ** 1.6);
-    const seed = {
+    const size = lerp(0.26, 0.9, Math.random() ** 1.6);
+    return {
       x: rr * Math.cos(th) * dist,
       y: u * dist,
       z: rr * Math.sin(th) * dist,
@@ -220,14 +231,29 @@ export function createNebula(): Nebula {
         new THREE.Euler(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI),
       ),
     };
-    // Distant galaxies redshift; a little colour spread also stops the group
-    // reading as seven copies of one sprite.
-    const gain = lerp(0.35, 0.9, Math.random());
-    tint.setHSL(lerp(0.05, 0.62, Math.random()), 0.35, 0.6).multiplyScalar(gain);
-    galaxies.mesh.setColorAt(i, tint);
-    return seed;
   });
-  galaxies.mesh.instanceColor.needsUpdate = true;
+
+  const galaxyBuckets: GalaxySeed[][] = Array.from({ length: GALAXY_VARIANTS }, () => []);
+  galaxySeeds.forEach((seed, i) => galaxyBuckets[i % GALAXY_VARIANTS].push(seed));
+
+  const galaxies = galaxyBuckets.map((bucket) => {
+    const texture = bakeGalaxyTexture(Math.floor(Math.random() * 0x7fffffff));
+    const layer: BillboardLayer = makeBillboardLayer(texture, bucket.length, 0.9);
+    layer.mesh.renderOrder = -3;
+    layer.mesh.instanceColor = new THREE.InstancedBufferAttribute(
+      new Float32Array(bucket.length * 3),
+      3,
+    );
+    for (let i = 0; i < bucket.length; i++) {
+      // Distant galaxies redshift; the colour spread also keeps the ones
+      // sharing a sprite from reading as copies of each other.
+      const gain = lerp(0.35, 0.9, Math.random());
+      tint.setHSL(lerp(0.05, 0.62, Math.random()), 0.35, 0.6).multiplyScalar(gain);
+      layer.mesh.setColorAt(i, tint);
+    }
+    layer.mesh.instanceColor.needsUpdate = true;
+    return { texture, layer, seeds: bucket };
+  });
 
   const dummy = new THREE.Object3D();
 
@@ -254,21 +280,23 @@ export function createNebula(): Nebula {
       s.material.size = s.spec.sizeRatio * spread;
     }
 
-    for (let i = 0; i < galaxySeeds.length; i++) {
-      const g = galaxySeeds[i];
-      dummy.position.set(g.x * spread, g.y * spread, g.z * spread);
-      dummy.quaternion.copy(g.quaternion);
-      dummy.scale.set(g.sx * spread, g.sy * spread, 1);
-      dummy.updateMatrix();
-      galaxies.mesh.setMatrixAt(i, dummy.matrix);
+    for (const g of galaxies) {
+      for (let i = 0; i < g.seeds.length; i++) {
+        const seed = g.seeds[i];
+        dummy.position.set(seed.x * spread, seed.y * spread, seed.z * spread);
+        dummy.quaternion.copy(seed.quaternion);
+        dummy.scale.set(seed.sx * spread, seed.sy * spread, 1);
+        dummy.updateMatrix();
+        g.layer.mesh.setMatrixAt(i, dummy.matrix);
+      }
+      g.layer.mesh.instanceMatrix.needsUpdate = true;
     }
-    galaxies.mesh.instanceMatrix.needsUpdate = true;
   };
 
   return {
     objects: [
       ...clouds.map((c) => c.layer.mesh),
-      galaxies.mesh,
+      ...galaxies.map((g) => g.layer.mesh),
       ...stars.map((s) => s.points),
     ],
     sync,
@@ -278,8 +306,10 @@ export function createNebula(): Nebula {
         c.texture.dispose();
       }
       starTexture.dispose();
-      galaxies.dispose();
-      galaxyTexture.dispose();
+      for (const g of galaxies) {
+        g.layer.dispose();
+        g.texture.dispose();
+      }
       for (const s of stars) {
         s.geometry.dispose();
         s.material.dispose();

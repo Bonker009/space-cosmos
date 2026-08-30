@@ -12,6 +12,7 @@ import * as THREE from "three";
 import { palette, type GraphData, type GraphNode } from "@/lib/graph";
 import { makeRadialTexture } from "./textures";
 import { DIM } from "./nodes";
+import { isHover, type Focus } from "./focus";
 
 /** Segments per arc. Raised from 7 so the travelling ripple below resolves as a
  *  wave rather than a kink. This is the first lever to pull back if it's heavy. */
@@ -70,7 +71,7 @@ const RIPPLE_WAVES = 1.5;
 export interface LinkLayer {
   objects: THREE.Object3D[];
   /** Rebuild arcs and advance the pulses. `dt` is in seconds. */
-  sync(hovered: number, dt: number): void;
+  sync(focus: Focus, dt: number): void;
   dispose(): void;
 }
 
@@ -287,7 +288,7 @@ export function createLinkLayer(data: GraphData, baseColors: THREE.Color[]): Lin
   const colorB = new THREE.Color();
   const colorT = new THREE.Color();
 
-  const sync = (hovered: number, dt: number) => {
+  const sync = (focus: Focus, dt: number) => {
     elapsed += dt;
 
     for (let i = 0; i < linkCount; i++) {
@@ -363,15 +364,16 @@ export function createLinkLayer(data: GraphData, baseColors: THREE.Color[]): Lin
       rippleFrame[rf + 3] = rippleAmp;
       rippleFrame[rf + 4] = wp;
 
-      const adjacent = hovered >= 0 && (a.id === hovered || b.id === hovered);
+      const adjacent = isHover(focus) && (a.id === focus.primary || b.id === focus.primary);
       const nearness = Math.max(0.12, Math.min(1, 1 - len / FADE));
       // Length says how close two things are; trunk says how much of the
       // skeleton the link is. Both belong in how strongly it draws.
       const structural = TRUNK_FLOOR + (1 - TRUNK_FLOOR) * trunk[i] ** TRUNK_CONTRAST;
+      const rest = GAIN * nearness * structural;
       let gain: number;
-      if (hovered < 0) gain = GAIN * nearness * structural;
+      if (focus.lit === null) gain = rest;
       else if (adjacent) gain = GAIN * 2.6;
-      else gain = GAIN * nearness * structural * DIM;
+      else gain = rest * DIM;
 
       // Each end takes its own node's colour, so a filament runs bright at a hub
       // and fades into the dim leaf it feeds.
@@ -442,7 +444,7 @@ export function createLinkLayer(data: GraphData, baseColors: THREE.Color[]): Lin
       const c2z = ctrlPoints[cp + 5];
       const rf = li * 5;
 
-      const adjacent = hovered >= 0 && (a.id === hovered || b.id === hovered);
+      const adjacent = isHover(focus) && (a.id === focus.primary || b.id === focus.primary);
       const head = pulseT[i];
       // Head white, tail settling back to the link's own colour.
       colorT.copy(baseColors[a.id]).lerp(baseColors[b.id], head).lerp(WHITE, 0.55);
@@ -480,8 +482,12 @@ export function createLinkLayer(data: GraphData, baseColors: THREE.Color[]): Lin
         // decay down the tail so the direction of travel is unmistakable.
         const along = Math.sin(tc * Math.PI);
         const decay = 1 - k / TRAIL;
+        // Mirrors the arc rule above, so a light never travels a wire that is
+        // dimmer than the light itself.
         const strength =
-          (hovered < 0 ? along : adjacent ? along * 1.8 : along * DIM) * decay * decay;
+          (focus.lit === null ? along : adjacent ? along * 1.8 : along * DIM) *
+          decay *
+          decay;
         pulseColors[o] = colorT.r * strength;
         pulseColors[o + 1] = colorT.g * strength;
         pulseColors[o + 2] = colorT.b * strength;

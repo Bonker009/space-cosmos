@@ -10,6 +10,7 @@ export default function Home() {
         meteors
         comet
         spaceship
+        eyes
         className="absolute inset-0 h-full w-full"
       />
     </main>

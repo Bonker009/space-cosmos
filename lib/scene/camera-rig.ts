@@ -16,12 +16,8 @@ const FIT_MARGIN = 1.18;
 const FIT_EASE = 0.05;
 /** Idle delay before the camera picks the auto-orbit back up. */
 const ORBIT_RESUME_MS = 2600;
-/** Close enough to sit among individual nodes. */
-const MIN_DISTANCE_RADII = 0.04;
-/** Far enough to see the whole graph small, but still inside the star shells,
- *  the nearest of which sits at 8 radii. */
-const MAX_DISTANCE_RADII = 7;
-/** Far plane, in graph radii. Must clear the outermost sky shell. */
+/** Far plane headroom past the camera, in graph radii. Must clear the
+ *  outermost sky shell, which is the Milky Way belt at 18 radii. */
 const FAR_RADII = 32;
 
 export interface CameraRig {
@@ -54,6 +50,16 @@ export function createCameraRig(
   // frame; with framing switched off on first touch there is nothing to fight.
   controls.enableZoom = true;
   controls.zoomSpeed = 0.85;
+  // The dolly is unbounded: the viewer can sit inside a single node or pull
+  // back until the whole sky is a speck. What used to make limits necessary was
+  // the frustum, not the controls — update() now tracks the near and far planes
+  // against the dolly instead of against the layout alone.
+  //
+  // Taken to the extreme this ends with the camera exactly on the target, where
+  // OrbitControls' spherical coordinates degenerate and rotation stops doing
+  // anything. Double-clicking empty space calls reframe() and recovers it.
+  controls.minDistance = 0;
+  controls.maxDistance = Infinity;
   controls.enablePan = true;
   // Panning in the screen plane, not along the ground plane: there is no ground
   // here, and a floating graph reads as sticking to the cursor this way.
@@ -140,20 +146,27 @@ export function createCameraRig(
       if (radius > 0) {
         rig.graphRadius = radius;
 
-        // The frustum has to track the graph, not sit at a fixed world size: the
-        // sky shells are all quoted in graph radii, so a constant far plane
-        // silently clips the outermost stars once the layout grows past it.
-        // Only rebuilt on a real change, since it costs a matrix each time.
-        const wantFar = radius * FAR_RADII;
-        if (Math.abs(camera.far - wantFar) > wantFar * 0.05) {
+        // The frustum tracks the graph and the dolly both. The sky shells are
+        // quoted in graph radii, so a constant far plane silently clips the
+        // outermost stars once the layout grows past it; and with the dolly
+        // unbounded, a far plane measured only from the origin would put the
+        // graph itself behind it as soon as the viewer pulled back far enough.
+        // Measuring from the camera instead keeps the whole sky in range at any
+        // distance. Only rebuilt on a real change, since it costs a matrix.
+        const distance = camera.position.distanceTo(controls.target);
+        const wantFar = distance + radius * FAR_RADII;
+        // Near follows the dolly down so the viewer can get inside a node
+        // without the near plane eating it, but never rises above the value the
+        // depth buffer wants at rest.
+        const wantNear = Math.max(Math.min(radius * 0.002, distance * 0.01), 0.01);
+        if (
+          Math.abs(camera.far - wantFar) > wantFar * 0.05 ||
+          Math.abs(camera.near - wantNear) > wantNear * 0.05
+        ) {
           camera.far = wantFar;
-          camera.near = Math.max(radius * 0.002, 0.1);
+          camera.near = wantNear;
           camera.updateProjectionMatrix();
         }
-        // Tracked live: pinning nodes out into the void grows the layout, and
-        // fixed world-unit limits would strand the viewer at the wrong scale.
-        controls.minDistance = radius * MIN_DISTANCE_RADII;
-        controls.maxDistance = radius * MAX_DISTANCE_RADII;
 
         if (rig.auto) {
           const vFov = THREE.MathUtils.degToRad(camera.fov);

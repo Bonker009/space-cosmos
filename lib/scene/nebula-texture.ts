@@ -150,10 +150,22 @@ export function bakeNebulaTexture(spec: NebulaSpec): THREE.CanvasTexture {
 /** Distant galaxies are small on screen, so detail beyond this is wasted. */
 const GALAXY_SIZE = 128;
 
+/** A deterministic stream of 0..1 values from one integer seed. */
+function stream(seed: number) {
+  let i = 0;
+  return () => hash2(seed, (i += 1), 91);
+}
+
 /**
  * A face-on spiral, baked once per galaxy. Inclination is not baked in: the
  * sprite is squashed and tilted per instance instead, so a handful of textures
  * covers everything from a face-on disc to a near edge-on sliver.
+ *
+ * Everything that gives a spiral its character — how many arms it has, how
+ * tightly they wind, how far the bulge dominates the disc — is drawn from the
+ * seed rather than fixed. Only the phase used to vary, which meant every galaxy
+ * in the sky was the same two-armed sprite at a different angle, and a sky of
+ * one repeated sprite reads as wallpaper however you scatter and tint it.
  */
 export function bakeGalaxyTexture(seed: number): THREE.CanvasTexture {
   const canvas = document.createElement("canvas");
@@ -166,10 +178,24 @@ export function bakeGalaxyTexture(seed: number): THREE.CanvasTexture {
 
   const image = ctx.createImageData(GALAXY_SIZE, GALAXY_SIZE);
   const px = image.data;
-  const phase = hash2(seed, 7, 3) * Math.PI * 2;
+  const rnd = stream(seed);
+  const phase = rnd() * Math.PI * 2;
+  // Two arms is the classic grand-design spiral; three and four are common
+  // enough in real catalogues to be worth the variety.
+  const arms = 2 + Math.floor(rnd() * 3);
+  // How fast the arm angle advances with radius. Low is a loose, open spiral;
+  // high winds it tight enough to read almost as a ring.
+  const winding = 2.2 + rnd() * 2.6;
+  // Concentration of the central bulge, and how fast the disc fades out.
+  const bulgeTight = 7 + rnd() * 6;
+  const diskFade = 2.5 + rnd() * 1.4;
+  // Arm contrast: high leaves dark lanes between bright arms, low washes the
+  // disc into a smooth ellipse.
+  const armSharp = 1.2 + rnd() * 1.6;
+  const armDepth = 0.45 + rnd() * 0.4;
   // Old, red stars crowd the bulge; the young blue ones live out in the arms.
-  const core: [number, number, number] = [255, 238, 205];
-  const arm: [number, number, number] = [150, 190, 255];
+  const core: [number, number, number] = [255, 228 + rnd() * 24, 186 + rnd() * 44];
+  const arm: [number, number, number] = [118 + rnd() * 62, 172 + rnd() * 38, 255];
 
   for (let y = 0; y < GALAXY_SIZE; y++) {
     for (let x = 0; x < GALAXY_SIZE; x++) {
@@ -184,9 +210,9 @@ export function bakeGalaxyTexture(seed: number): THREE.CanvasTexture {
 
       // Winding the arm angle with radius is what makes it a spiral rather
       // than a pinwheel of straight spokes.
-      const swirl = Math.sin(2 * (Math.atan2(ny, nx) + r * 3.4 + phase)) * 0.5 + 0.5;
-      const bulge = Math.exp(-r * 9);
-      const disk = Math.exp(-r * 3.1) * (0.35 + 0.65 * swirl ** 1.7);
+      const swirl = Math.sin(arms * (Math.atan2(ny, nx) + r * winding + phase)) * 0.5 + 0.5;
+      const bulge = Math.exp(-r * bulgeTight);
+      const disk = Math.exp(-r * diskFade) * (1 - armDepth + armDepth * swirl ** armSharp);
       const density = (bulge * 1.2 + disk * 0.55) * (1 - smoothstep(0.72, 1, r));
 
       const t = smoothstep(0.05, 0.45, r);

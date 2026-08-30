@@ -22,6 +22,10 @@ const TRAIL = 42;
 const TRAIL_STEP = 0.045;
 /** Trail point size, in graph radii. */
 const TRAIL_SIZE = 0.03;
+/** Reach of the engine light, in hull lengths. */
+const ENGINE_RANGE = 4;
+/** Engine light brightness, as irradiance at one hull length. */
+const ENGINE_LIGHT = 7;
 
 export interface Spaceship {
   objects: THREE.Object3D[];
@@ -82,6 +86,17 @@ export function createSpaceship(): Spaceship {
   glow.position.z = 0.55;
   hull.add(glow);
 
+  // The sprite is additive and lights nothing, so on its own the exhaust
+  // reads as a decal sitting behind an unrelated hull. A short-range light at
+  // the nozzle puts the falloff onto the hull itself, which is what makes a
+  // craft read as self-lit against a dark field. Range is tight enough that it
+  // never reaches the graph, so it costs one shader recompile and nothing per
+  // frame. Lifted off the axis because the wing faces are +/-Y: a light sitting
+  // dead on the centreline would graze them and leave them unlit.
+  const engineLight = new THREE.PointLight(0x8ec8ff, 0, 0, 2);
+  engineLight.position.set(0, 0.1, 0.52);
+  hull.add(engineLight);
+
   // --- exhaust trail ------------------------------------------------------
 
   const trailPositions = new Float32Array(TRAIL * 3);
@@ -137,6 +152,13 @@ export function createSpaceship(): Spaceship {
     const scale = Math.max(graphRadius, 1);
     // Point size is in world units and ignores object scale — set it directly.
     trailMaterial.size = TRAIL_SIZE * scale;
+    // A PointLight reads distance and intensity in world units, so neither one
+    // inherits the hull scale the way the light position does. With decay 2 the
+    // irradiance falls as 1/d², so intensity has to track the square of the hull
+    // length for the craft to be lit identically at any graph size.
+    const hullLength = SIZE * scale;
+    engineLight.distance = ENGINE_RANGE * hullLength;
+    engineLight.intensity = ENGINE_LIGHT * hullLength * hullLength;
 
     orbitAt(elapsed, pos);
     // Aim at where it will be shortly, rather than differentiating the path.

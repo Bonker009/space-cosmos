@@ -14,25 +14,25 @@ import {
 } from "@/lib/graph";
 import { createCameraRig } from "@/lib/scene/camera-rig";
 import { createLinkLayer } from "@/lib/scene/links";
+import { createGalacticFrame } from "@/lib/scene/galactic";
 import { createNebula } from "@/lib/scene/nebula";
 import { createWind } from "@/lib/scene/wind";
 import { createMilkyWay } from "@/lib/scene/milkyway";
 import { createMeteors } from "@/lib/scene/meteors";
 import { createComet } from "@/lib/scene/comet";
 import { createSpaceship } from "@/lib/scene/spaceship";
+import { createEyes } from "@/lib/scene/eyes";
 import { createNodeLayer } from "@/lib/scene/nodes";
 import { pickAt } from "@/lib/scene/picking";
+import { NO_FOCUS, type Focus } from "@/lib/scene/focus";
 
 const NODE_TARGET = 2400;
 const FOV = 55;
 /** Fog density is derived from the graph radius, so the look is scale-free. */
 const FOG_K = 1.7;
-/**
- * The sky is drawn well outside the graph, so the far plane follows the
- * layout too. Precision is set by the near plane, not this, so the extra
- * range is effectively free.
- */
-const FAR_RADII = 18;
+// The frustum belongs to the camera rig, which is the only thing that knows how
+// far the viewer has dollied out. It used to be set here too, at 18 radii
+// against the rig's 32, so the two overwrote each other every single frame.
 /** Ticks run before the first frame so the camera opens on a formed graph. */
 const PRESETTLE_TICKS = 90;
 /** Ticks run up front when motion is reduced, so the graph arrives laid out. */
@@ -54,6 +54,11 @@ export interface GraphViewProps {
   comet?: boolean;
   /** A small craft making slow passes, with an exhaust trail. */
   spaceship?: boolean;
+  /**
+   * Spiked, glowing eyes that open out of the dark all around the graph, watch,
+   * blink, and fade back out.
+   */
+  eyes?: boolean;
 }
 
 export default function GraphView({
@@ -63,6 +68,7 @@ export default function GraphView({
   meteors = false,
   comet = false,
   spaceship = false,
+  eyes = false,
 }: GraphViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -109,12 +115,29 @@ export default function GraphView({
     camera.position.set(0, 0, 420);
 
     scene.add(new THREE.AmbientLight(0x5878c8, 1.15));
+    // Key and rim hang off the camera rather than the world. The rig
+    // auto-orbits, so world-fixed lights leave the ship shaded by wherever it
+    // happens to be flying: on half of every pass its hull faces away from the
+    // key and flattens into a silhouette. Camera-relative keeps the three-point
+    // read steady through the orbit. The spheres barely notice either way --
+    // their emissive ramp swamps the diffuse term.
+    //
+    // Both the light and its target have to be parented. A DirectionalLight
+    // aims from its own position at target.position, and target defaults to an
+    // unparented object at the world origin, so attaching only the light would
+    // leave it aiming back at the middle of the graph from a moving point.
     const key = new THREE.DirectionalLight(0xdce8ff, 1.5);
     key.position.set(1, 1.4, 1);
-    scene.add(key);
+    key.target.position.set(0, 0, 0);
+    camera.add(key, key.target);
     const rim = new THREE.DirectionalLight(0x3f6bd8, 0.9);
     rim.position.set(-1, -0.6, -0.8);
-    scene.add(rim);
+    rim.target.position.set(0, 0, 0);
+    camera.add(rim, rim.target);
+    // Lights are gathered by traversing the scene, so a camera left outside it
+    // contributes none of its children. The camera sits at identity under the
+    // scene, so this changes no transform.
+    scene.add(camera);
 
     // ---- scene layers ----------------------------------------------------
 
@@ -126,12 +149,16 @@ export default function GraphView({
 
     const nodeLayer = createNodeLayer(data);
     const linkLayer = createLinkLayer(data, nodeLayer.baseColors);
-    const nebula = createNebula();
+    // One plane, one core, one set of dust lanes, shared by both bands so they
+    // describe a single galaxy rather than two crossing each other.
+    const galactic = createGalacticFrame();
+    const nebula = createNebula(galactic);
     const windLayer = wind ? createWind() : null;
-    const milkyWayLayer = milkyWay ? createMilkyWay() : null;
+    const milkyWayLayer = milkyWay ? createMilkyWay(galactic) : null;
     const meteorLayer = meteors ? createMeteors() : null;
     const cometLayer = comet ? createComet() : null;
     const shipLayer = spaceship ? createSpaceship() : null;
+    const eyeLayer = eyes ? createEyes() : null;
 
     for (const o of [
       ...(milkyWayLayer?.objects ?? []),
@@ -140,6 +167,7 @@ export default function GraphView({
       ...(cometLayer?.objects ?? []),
       ...(meteorLayer?.objects ?? []),
       ...(shipLayer?.objects ?? []),
+      ...(eyeLayer?.objects ?? []),
       ...linkLayer.objects,
       ...nodeLayer.objects,
     ]) {
@@ -153,6 +181,7 @@ export default function GraphView({
     let viewW = 1;
     let viewH = 1;
     let hovered = -1;
+    let focus: Focus = NO_FOCUS;
     let dragging = -1;
     /** Nodes the viewer has taken out of the layout and placed by hand. */
     const pinned = new Set<number>();
@@ -170,32 +199,38 @@ export default function GraphView({
     const dragPoint = new THREE.Vector3();
     const planeNormal = new THREE.Vector3();
 
+    /**
+     * A hovered node lights itself and its neighbours; nothing hovered lights
+     * the whole graph. Assembled in one place so every layer is handed the same
+     * description rather than each deriving its own from a raw id.
+     */
+    const refreshFocus = () => {
+      focus =
+        hovered >= 0
+          ? { primary: hovered, lit: data.neighbours[hovered] }
+          : NO_FOCUS;
+      nodeLayer.setFocus(focus);
+    };
+
     const setHovered = (next: number) => {
       if (next === hovered) return;
       hovered = next;
       el.style.cursor = next >= 0 ? "grab" : "";
-      nodeLayer.setHovered(next);
+      refreshFocus();
     };
 
     const syncScene = (dt: number) => {
-      nodeLayer.sync(hovered, camera);
-      linkLayer.sync(hovered, dt);
+      nodeLayer.sync(camera, dt);
+      linkLayer.sync(focus, dt);
       nebula.sync(camera, rig.graphRadius);
       windLayer?.sync(dt, rig.graphRadius);
       milkyWayLayer?.sync(camera, rig.graphRadius);
       meteorLayer?.sync(dt, rig.graphRadius);
       cometLayer?.sync(dt, rig.graphRadius);
       shipLayer?.sync(dt, rig.graphRadius);
+      eyeLayer?.sync(dt, camera, rig.graphRadius);
       // Scale fog to the graph so depth reads the same at any layout size.
       fog.density = FOG_K / Math.max(rig.graphRadius, 1);
-
-      // Chased rather than set outright: the radius moves every frame and
-      // rebuilding the projection matrix for a sub-percent change is waste.
-      const far = Math.max(rig.graphRadius, 1) * FAR_RADII;
-      if (Math.abs(far - camera.far) > camera.far * 0.02) {
-        camera.far = far;
-        camera.updateProjectionMatrix();
-      }
     };
 
     const renderFrame = (dt: number) => {
@@ -450,13 +485,14 @@ export default function GraphView({
       meteorLayer?.dispose();
       cometLayer?.dispose();
       shipLayer?.dispose();
+      eyeLayer?.dispose();
       renderer.dispose();
       renderer.forceContextLoss();
       el.remove();
     };
     // `wind` changes what is in the scene, so flipping it rebuilds. The teardown
     // above is symmetric, so that is safe — just not something to do per frame.
-  }, [wind, milkyWay, meteors, comet, spaceship]);
+  }, [wind, milkyWay, meteors, comet, spaceship, eyes]);
 
   return <div ref={containerRef} aria-hidden="true" className={className} />;
 }
